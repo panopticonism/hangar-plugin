@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.5.0
+
+- An **Epics** section, for an epic or story whose tickets are small enough for one Claude. *New epic…* (the + on Epics, or right-click a project) takes its ID and title, or just a name, then its ticket IDs. One Claude works through them, told to give each ticket its own branch, worktrees and PR.
+- An epic's tickets are listed under it, each with its branches, PRs and CI, or *not started*. They're no longer under Tickets, and opening one opens the epic. The epic's row says how many are merged, which still counts after their worktrees are removed.
+- *Diff* on an epic shows all its tickets' changes; on one of its tickets, just that one's. *Add tickets to epic…* and *Take out of epic* change it later, and can write the change in its Claude's prompt for you to send. *Remove epic* closes its Claude and puts its tickets back under Tickets, with their worktrees and branches as they were.
+
 ## 3.4.2
 
 - A worktree on no branch (a detached HEAD, as Claude desktop makes them) has a remove button, like a merged one. It says what would be lost first: uncommitted changes, and commits no branch, tag or remote has. If there are any, the button is *Remove and discard*. *Remove merged worktree* is now just *Remove worktree*, since it covers both.

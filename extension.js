@@ -1,4 +1,4 @@
-// Hangar: chats, tickets and PR reviews in the editor's sidebar, each with its own Claude, and every
+// Hangar: chats, tickets, epics and PR reviews in the editor's sidebar, each with its own Claude, and every
 // git worktree under the root folder grouped by ticket with its branch and PR.
 // The root is the window's first folder (or the "Root folder" setting): a repo, a folder of repos,
 // or a meta-repo. The Hangar window holds the root plus the active ticket's worktrees; switching
@@ -359,6 +359,10 @@ function readDrafts({ prune = true, since } = {}) {
         fs.unlinkSync(path.join(DRAFTS_DIR, f));
         continue;
       }
+      if (isEpic(d.ticket) && prune && !fs.existsSync(epicFile(epicId(d.ticket)))) {
+        fs.unlinkSync(path.join(DRAFTS_DIR, f));
+        continue;
+      }
       // A ticket that took branches keeps each one while it has worktrees (that's what holds them
       // under it); any other draft is done once its ticket has a worktree
       if (d.adopted && prune) {
@@ -474,7 +478,64 @@ function reviewAt(dir, repoDir, branch) {
   return r ? `review:${r.id}` : null;
 }
 
-const displayName = (name) => isChat(name) ? chats[chatId(name)]?.title || 'Chat'
+// Epics: several tickets (an epic's, a story's) worked through by one Claude, each ticket on its own
+// branch, in its own worktrees, with its own PR. Each is ~/.cache/hangar/epics/<id>.json: { id, name,
+// title, root, tickets, done, at }. Its Claude is tagged epic:<id>. A worktree still belongs to its
+// ticket; the epic is the thread that ticket opens in, so it isn't listed under Tickets as well.
+const EPICS_DIR = path.join(HOME, '.cache/hangar/epics');
+let epics = {};
+const isEpic = (name) => String(name).startsWith('epic:');
+const epicId = (name) => String(name).slice(5);
+const epicFile = (id) => path.join(EPICS_DIR, `${id}.json`);
+function readEpics() {
+  const next = {};
+  for (const f of jsonFiles(EPICS_DIR)) {
+    try {
+      const e = JSON.parse(fs.readFileSync(path.join(EPICS_DIR, f), 'utf8'));
+      if (e.id && Array.isArray(e.tickets)) next[e.id] = e;
+    } catch {}
+  }
+  epics = next;
+  ticketsMemo = null;
+}
+// Changes an epic's record as it is on disk now: another window may have changed it since it was read
+function updateEpic(id, change) {
+  let e;
+  try { e = JSON.parse(fs.readFileSync(epicFile(id), 'utf8')); } catch { return; }
+  writeJson(epicFile(id), { ...e, ...change(e) });
+  readEpics();
+}
+// The epic a ticket is in. One with the epic's own ID is its too: work on the epic itself
+const epicOf = (ticket) => Object.values(epics).find((e) => e.tickets.includes(ticket) || e.id === ticket);
+// The thread a ticket's work is in: its epic, else the ticket (or chat, or review) itself
+const ownerOf = (name) => { const e = name && epicOf(name); return e ? `epic:${e.id}` : name; };
+const looseTickets = () => tickets().filter((t) => !epicOf(t.name));
+
+// A ticket is done when every PR it has is merged. That's kept in the epic's record, so it still
+// counts once its worktrees are removed
+function noteDone() {
+  for (const e of Object.values(epics)) {
+    const done = e.tickets.filter((name) => {
+      const wts = worktreesOf(name);
+      // No worktrees any more, or a PR not looked up (yet): as it was
+      const known = wts.length && wts.every((w) => w.pr !== undefined && !(w.prError && !w.pr));
+      return known ? wts.every((w) => w.pr?.state === 'MERGED') : e.done?.includes(name);
+    });
+    if (done.join() !== (e.done || []).join()) try { updateEpic(e.id, () => ({ done })); } catch {}
+  }
+}
+
+// Which of an epic's tickets a branch its Claude made is for: the one Claude says, else the one the
+// branch names, else none of them (it shows under the epic itself)
+function epicTicketFor(name, branch, said) {
+  const e = epics[epicId(name)];
+  const told = said && e?.tickets.find((t) => t.toUpperCase() === said.toUpperCase());
+  if (told) return told;
+  const owner = draftFor(branch) || ticketOf(branch);
+  return e && (owner === e.id || e.tickets.includes(owner)) ? owner : name;
+}
+
+const displayName = (name) => isEpic(name) ? epics[epicId(name)]?.name || 'Epic' : isChat(name) ? chats[chatId(name)]?.title || 'Chat'
   : isReview(name) ? (reviews[reviewId(name)] ? `Review of ${reviews[reviewId(name)].repo} #${reviews[reviewId(name)].number}` : 'Review')
   : name;
 
@@ -487,19 +548,21 @@ function tickets() {
   if (ticketsMemo) return ticketsMemo.list;
   const byName = new Map();
   for (const wt of worktrees.values()) {
-    // A chat's or review's worktrees show under it (worktreesOf), not as a ticket
-    if (isChat(wt.ticket) || isReview(wt.ticket)) continue;
+    // A chat's, review's or epic's own worktrees show under it (worktreesOf), not as a ticket
+    if (isChat(wt.ticket) || isReview(wt.ticket) || isEpic(wt.ticket)) continue;
     if (!byName.has(wt.ticket)) byName.set(wt.ticket, []);
     byName.get(wt.ticket).push(wt);
   }
-  for (const name of Object.keys(drafts)) if (!isChat(name) && !isReview(name) && !byName.has(name)) byName.set(name, []);
+  for (const name of Object.keys(drafts)) if (!isChat(name) && !isReview(name) && !isEpic(name) && !byName.has(name)) byName.set(name, []);
+  // An epic's tickets are there before they have any work
+  for (const e of Object.values(epics)) for (const name of e.tickets) if (!byName.has(name)) byName.set(name, []);
   // A ticket is one ticket even if its repos are in different projects: it's listed (and its Claude
   // starts) in the first project, in Hangar order (this window's own first), that has one of them
   const order = projects();
   const list = [...byName.entries()]
     .map(([name, wts]) => {
       wts.sort((a, b) => a.repo.localeCompare(b.repo));
-      const root = order.find((r) => wts.some((w) => w.root === r)) || drafts[name]?.root || ROOT;
+      const root = order.find((r) => wts.some((w) => w.root === r)) || drafts[name]?.root || epicOf(name)?.root || ROOT;
       return { name, draft: !wts.length ? drafts[name] : null, worktrees: wts, root };
     })
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
@@ -511,6 +574,7 @@ function tickets() {
 function rootOf(name) {
   if (isChat(name)) return chats[chatId(name)]?.root || ROOT;
   if (isReview(name)) return reviews[reviewId(name)]?.root || ROOT;
+  if (isEpic(name)) return epics[epicId(name)]?.root || ROOT;
   return ticketByName(name)?.root || drafts[name]?.root || ROOT;
 }
 // Where a ticket's or chat's Claude runs: a chat can be listed under a project (root) but run in a
@@ -531,12 +595,21 @@ function resumableSession(name, cwd) {
 const ticketByName = (name) => { tickets(); return ticketsMemo.byName.get(name); };
 // The worktrees of a ticket, of a chat whose Claude made some (they're claimed for it like a
 // ticket's, and go with it when it becomes a ticket), or of a review (the PR's)
-const worktreesOf = (name) => isChat(name) || isReview(name)
+// An epic's are all its tickets', in the epic's order, after any of its own
+const worktreesOf = (name) => isEpic(name) ? epicWorktrees(epics[epicId(name)])
+  : isChat(name) || isReview(name)
   ? [...worktrees.values()].filter((w) => w.ticket === name).sort((a, b) => a.repo.localeCompare(b.repo))
   : ticketByName(name)?.worktrees || [];
-// A chat, review or ticket as switching to it needs it: its name and worktrees
-const threadOf = (name) => isChat(name) || isReview(name)
-  ? ((isChat(name) ? chats[chatId(name)] : reviews[reviewId(name)]) ? { name, worktrees: worktreesOf(name) } : null)
+const ownOf = (e, w) => w.ticket === `epic:${e.id}` || w.ticket === e.id;
+function epicWorktrees(e) {
+  if (!e) return [];
+  const at = (w) => e.tickets.indexOf(w.ticket);
+  return [...worktrees.values()].filter((w) => ownOf(e, w) || at(w) >= 0)
+    .sort((a, b) => at(a) - at(b) || a.repo.localeCompare(b.repo));
+}
+// A chat, review, epic or ticket as switching to it needs it: its name and worktrees
+const threadOf = (name) => isChat(name) || isReview(name) || isEpic(name)
+  ? ((isChat(name) ? chats[chatId(name)] : isEpic(name) ? epics[epicId(name)] : reviews[reviewId(name)]) ? { name, worktrees: worktreesOf(name) } : null)
   : ticketByName(name);
 
 // One scan at a time. A scan asked for while one is running (say right after a delete) runs again
@@ -563,6 +636,7 @@ function poll() {
     if (!worktrees.size) readDrafts({ prune: false });
     // Reviews say which worktrees are theirs, so they're read before the worktrees are found
     readReviews();
+    readEpics();
     const started = Date.now();
     await discover();
     await Promise.all([...worktrees.values()].map(localStatus));
@@ -574,6 +648,7 @@ function poll() {
     setTimeout(markScanned, FIRST_PR_WAIT_MS);
     const due = [...worktrees.values()].filter((wt) => Date.now() - wt.prAt > (['MERGED', 'CLOSED'].includes(wt.pr?.state) ? DONE_PR_TTL_MS : PR_TTL_MS));
     for (let i = 0; i < due.length; i += 6) await Promise.all(due.slice(i, i + 6).map(prStatus));
+    noteDone();
     tree.refresh();
     updateStatusBar();
     syncFolders();
@@ -611,7 +686,7 @@ function worstChecks(wts) {
 // title changes (an editor can't rename a terminal it made). Terminals from before are named Chat · <id>.
 // A review's is named after its repo and PR, which don't change.
 const terminalName = (name) => isChat(name) ? `${displayName(name)} · ${chatId(name)}`
-  : isReview(name) ? `Review · ${reviewId(name)}` : `Claude · ${name}`;
+  : isReview(name) ? `Review · ${reviewId(name)}` : isEpic(name) ? `Epic · ${epicId(name)}` : `Claude · ${name}`;
 function claudeTerminalFor(name) {
   if (!isChat(name)) return vscode.window.terminals.find((t) => t.name === terminalName(name));
   const id = chatId(name);
@@ -811,7 +886,7 @@ const PALETTE_HEX = ['#1a85ff,#3794ff', '#d18616,#d18616', '#652d90,#b180d7', '#
   '#0598bc,#11a8cd', '#bc05bc,#bc3fbc'];
 let colorOf = {};
 function assignColors() {
-  const names = [...tickets().map((t) => t.name), ...Object.values(chats).map((c) => `chat:${c.id}`),
+  const names = [...looseTickets().map((t) => t.name), ...Object.keys(epics).map((id) => `epic:${id}`), ...Object.values(chats).map((c) => `chat:${c.id}`),
     ...Object.keys(reviews).map((id) => `review:${id}`)];
   const next = Object.fromEntries(Object.entries(colorOf).filter(([n]) => names.includes(n)));
   for (const name of names) {
@@ -821,7 +896,7 @@ function assignColors() {
   }
   // Recolor only when something changed: re-asking VS Code for every row's color makes the
   // dimmed agent text flash white for a moment
-  const dirs = [...worktrees.values()].map((w) => `${w.dir}:${w.ticket}`).sort().join('|');
+  const dirs = [...worktrees.values()].map((w) => `${w.dir}:${ownerOf(w.ticket)}`).sort().join('|');
   const changed = JSON.stringify(next) !== JSON.stringify(colorOf) || dirs !== colorDirs;
   colorOf = next;
   colorDirs = dirs;
@@ -831,7 +906,7 @@ function assignColors() {
   }
 }
 let colorDirs = '';
-const ticketColor = (name) => new vscode.ThemeColor(PALETTE[colorOf[name] ?? 0]);
+const ticketColor = (name) => new vscode.ThemeColor(PALETTE[colorOf[ownerOf(name)] ?? 0]);
 const ticketUri = (name, part = '') => vscode.Uri.from({ scheme: 'hangar-ticket', path: `/${name}${part}` });
 
 class Colors {
@@ -877,6 +952,7 @@ class Tree {
       chats: Object.values(chats).map((c) => [c.id, c.title, worktreesOf(`chat:${c.id}`).map((w) => [w.id, w.branch, w.local, w.pr])]),
       tickets: tickets().map((t) => [t.name, !!t.draft, t.worktrees.map((w) => [w.id, w.branch, w.local, w.pr])]),
       reviews: Object.values(reviews).map((r) => [r.id, r.title, worktreesOf(`review:${r.id}`).map((w) => [w.id, w.branch, w.local, w.pr])]),
+      epics: Object.values(epics).map((e) => [e, epicWorktrees(e).map((w) => [w.id, w.ticket])]),
       terminals: vscode.window.terminals.map((t) => t.name),
     });
     if (shown === this.shown) return;
@@ -885,9 +961,9 @@ class Tree {
   }
 
   getChildren(el) {
-    // One panel with three groups (separate panels can't shrink to fit, which leaves a gap); with
+    // One panel with four groups (separate panels can't shrink to fit, which leaves a gap); with
     // several projects, each project holds its own groups
-    const groups = (root) => [{ kind: 'chats', root }, { kind: 'tickets', root }, { kind: 'reviews', root }];
+    const groups = (root) => [{ kind: 'chats', root }, { kind: 'tickets', root }, { kind: 'epics', root }, { kind: 'reviews', root }];
     if (!el && !this.ready) return scanned.then(() => { this.ready = true; return this.getChildren(); });
     if (!el) {
       const roots = projects();
@@ -900,8 +976,24 @@ class Tree {
       return list.length ? list : [{ kind: 'empty', what: 'chats', root: el.root }];
     }
     if (el.kind === 'tickets') {
-      const list = tickets().filter((t) => t.root === el.root).map((t) => ({ kind: 'ticket', name: t.name }));
+      const list = looseTickets().filter((t) => t.root === el.root).map((t) => ({ kind: 'ticket', name: t.name }));
       return list.length ? list : [{ kind: 'empty', what: 'tickets', root: el.root }];
+    }
+    if (el.kind === 'epics') {
+      const list = Object.values(epics).filter((e) => (e.root || ROOT) === el.root)
+        .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })).map((e) => ({ kind: 'epic', name: `epic:${e.id}` }));
+      return list.length ? list : [{ kind: 'empty', what: 'epics', root: el.root }];
+    }
+    // An epic: its Claude, any worktrees on no ticket of it, then its tickets with theirs
+    if (el.kind === 'epic') {
+      const e = epics[epicId(el.name)];
+      if (!e) return [];
+      return [{ kind: 'agent', name: el.name }, ...repoRows(epicWorktrees(e).filter((w) => ownOf(e, w)), el.name),
+        ...e.tickets.map((name) => ({ kind: 'epicTicket', name, epic: e.id }))];
+    }
+    // A ticket that had a Claude of its own before it was in the epic shows it while it still runs
+    if (el.kind === 'epicTicket') {
+      return [...(claudeTerminalFor(el.name) ? [{ kind: 'agent', name: el.name }] : []), ...repoRows(worktreesOf(el.name), el.name)];
     }
     if (el.kind === 'reviews') {
       const list = Object.values(reviews).filter((r) => (r.root || ROOT) === el.root)
@@ -936,6 +1028,9 @@ class Tree {
     if (el.kind === 'project') return this.projectItem(el.root);
     if (el.kind === 'chats') return this.groupItem('Chats', 'chats', el.root, 'comment-discussion', `Chats: Claude in ${projectName(el.root)}, no ticket or branch yet`);
     if (el.kind === 'tickets') return this.groupItem('Tickets', 'tickets', el.root, 'tag', `Tickets: Claude at ${projectName(el.root)} plus a worktree for each repo it touches`);
+    if (el.kind === 'epics') return this.groupItem('Epics', 'epics', el.root, 'layers', 'Epics: several tickets with one Claude, each ticket on its own branch with its own PR');
+    if (el.kind === 'epic') return this.epicItem(epics[epicId(el.name)]);
+    if (el.kind === 'epicTicket') return this.epicTicketItem(el);
     if (el.kind === 'reviews') return this.groupItem('Reviews', 'reviews', el.root, 'eye', 'Reviews: a pull request checked out in a worktree of its own, with a Claude that reviews it');
     if (el.kind === 'review') return this.reviewItem(reviews[reviewId(el.name)]);
     if (el.kind === 'nowt') return this.noWorktreeItem(el.name);
@@ -964,6 +1059,41 @@ class Tree {
     item.iconPath = new vscode.ThemeIcon('tag', ticketColor(t.name));
     item.tooltip = `${t.name}: click to switch this window to it`;
     item.command = { command: 'hangar.openTicket', title: 'Open ticket', arguments: [{ kind: 'ticket', name: t.name }] };
+    return item;
+  }
+
+  epicItem(e) {
+    const name = `epic:${e.id}`;
+    const active = name === activeTicket;
+    const item = new vscode.TreeItem(active ? { label: e.name, highlights: [[0, e.name.length]] } : e.name, vscode.TreeItemCollapsibleState.Expanded);
+    item.id = name;
+    const done = e.done?.length || 0;
+    const total = e.tickets.length;
+    item.contextValue = total && done === total ? 'epic.removable' : 'epic';
+    const progress = done ? `${done}/${total} merged` : `${total} ticket${total === 1 ? '' : 's'}`;
+    item.description = [active ? '● here' : '', CI_NOTE[worstChecks(worktreesOf(name))], progress, e.title].filter(Boolean).join(' · ');
+    item.resourceUri = ticketUri(name);
+    item.iconPath = new vscode.ThemeIcon('layers', ticketColor(name));
+    item.tooltip = `${[e.name, e.title].filter(Boolean).join(': ')}\n${e.tickets.map((t) => `${e.done?.includes(t) ? '✓' : '·'} ${t}`).join('\n')}\nClick to switch this window to it`;
+    item.command = { command: 'hangar.openTicket', title: 'Open epic', arguments: [{ kind: 'epic', name }] };
+    return item;
+  }
+
+  epicTicketItem({ name, epic }) {
+    const wts = worktreesOf(name);
+    const done = epics[epic]?.done?.includes(name);
+    const item = new vscode.TreeItem(name, this.getChildren({ kind: 'epicTicket', name }).length
+      ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None);
+    // The editor remembers a row as it was first: an ID of its own once it has something under it
+    item.id = `epicticket:${epic}:${name}${wts.length ? '' : ':empty'}`;
+    item.contextValue = wts.length ? 'epicTicket.started' : 'epicTicket';
+    item.description = done ? 'merged' : wts.length ? CI_NOTE[worstChecks(wts)] || '' : 'not started';
+    if (wts.length) item.resourceUri = ticketUri(name);
+    else item.resourceUri = vscode.Uri.from({ scheme: 'hangar-agent', path: `/epic-ticket/${name}` });
+    item.iconPath = done ? new vscode.ThemeIcon('check', new vscode.ThemeColor('charts.purple'))
+      : new vscode.ThemeIcon('tag', wts.length ? ticketColor(name) : new vscode.ThemeColor('disabledForeground'));
+    item.tooltip = `${name}, in ${displayName(`epic:${epic}`)}: ${done ? 'merged' : wts.length ? 'has a worktree for each repo it touches' : 'the epic’s Claude hasn’t made a worktree for it yet'}`;
+    item.command = { command: 'hangar.openTicket', title: 'Open epic', arguments: [{ kind: 'epic', name: `epic:${epic}` }] };
     return item;
   }
 
@@ -997,6 +1127,8 @@ class Tree {
         tooltip: `Start a chat with Claude in ${projectName(root)}` },
       tickets: { label: 'No tickets yet', icon: 'tag', command: 'hangar.newTicket', title: 'New ticket…',
         tooltip: 'Start a ticket: give its ID and Claude adds the repos it needs' },
+      epics: { label: 'No epics yet', icon: 'layers', command: 'hangar.newEpic', title: 'New epic…',
+        tooltip: 'Give one Claude several tickets: each gets its own branch and PR' },
       reviews: { label: 'No reviews yet', icon: 'eye', command: 'hangar.newReview', title: 'New review…',
         tooltip: 'Review a pull request: give its number or link, and Claude reviews it in a worktree of its own' },
     }[what];
@@ -1102,7 +1234,7 @@ class Tree {
     const at = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     item.tooltip = checks.length
       ? `Claude is idle until a check it runs in the background reports:\n${checks.map((c) => `${c.description} (since ${at(c.since)})`).join('\n')}`
-      : `Claude is ${label.replace('agent · ', '')}${resumable ? '. Click the ' + (isChat(name) ? 'chat' : isReview(name) ? 'review' : 'ticket') + ' to resume it' : ''}`;
+      : `Claude is ${label.replace('agent · ', '')}${resumable ? '. Click the ' + (isChat(name) ? 'chat' : isReview(name) ? 'review' : isEpic(name) ? 'epic' : 'ticket') + ' to resume it' : ''}`;
     return item;
   }
 
@@ -1233,14 +1365,14 @@ let statusBar;
 let diffStatus;
 
 function updateStatusBar() {
-  // The badge counts every ticket, and every chat with worktrees, whatever this window is on
-  const threads = [...tickets().map((t) => t.worktrees), ...Object.keys(chats).map((id) => worktreesOf(`chat:${id}`))];
+  // The badge counts every ticket and epic, and every chat with worktrees, whatever this window is on
+  const threads = [...looseTickets().map((t) => t.worktrees), ...Object.values(epics).map(epicWorktrees), ...Object.keys(chats).map((id) => worktreesOf(`chat:${id}`))];
   const failing = threads.filter((wts) => worstChecks(wts) === 'fail').length;
-  treeView.badge = failing ? { value: failing, tooltip: `${failing} ticket(s) or chat(s) with failing CI` } : undefined;
+  treeView.badge = failing ? { value: failing, tooltip: `${failing} ticket(s), epic(s) or chat(s) with failing CI` } : undefined;
   if (!activeTicket) { statusBar.hide(); return; }
-  if (isChat(activeTicket) || isReview(activeTicket)) {
+  if (isChat(activeTicket) || isReview(activeTicket) || isEpic(activeTicket)) {
     const r = isReview(activeTicket) && reviews[reviewId(activeTicket)];
-    statusBar.text = r ? `$(eye) ${r.repo} #${r.number}` : `$(comment-discussion) ${displayName(activeTicket)}`;
+    statusBar.text = r ? `$(eye) ${r.repo} #${r.number}` : `$(${isEpic(activeTicket) ? 'layers' : 'comment-discussion'}) ${displayName(activeTicket)}`;
     statusBar.tooltip = 'Show Hangar';
     statusBar.show();
     return;
@@ -1317,6 +1449,8 @@ function syncFolders() {
 }
 
 async function openTicket(name, { showClaude = true } = {}) {
+  // A ticket in an epic opens as the epic: that's where its Claude and the rest of its work are
+  name = ownerOf(name);
   const t = threadOf(name);
   if (!t) return;
   const wanted = windowFolders(name, t);
@@ -1382,6 +1516,23 @@ function claudePrompt(name) {
       promptFacts({ folder: cwdOf(name), ...(wts.length ? { worktrees: wts.map((w) => ({ repo: w.repo, dir: w.dir, branch: w.branch })) } : {}), repos }),
     ].join('\n\n');
   }
+  if (isEpic(name)) {
+    const e = epics[epicId(name)];
+    const of = (wts) => wts.map((w) => ({ repo: w.repo, dir: w.dir, branch: w.branch }));
+    const own = epicWorktrees(e).filter((w) => ownOf(e, w));
+    const forTicket = link('diff').replace(encodeURIComponent(name), '<ticket>');
+    return [
+      "This session is for the `epic` below: several small `tickets` you work through in one conversation. Use what you learn on one for the next, but keep their work apart: each ticket has its own branch, its own worktrees and its own PR, so each can be reviewed and merged by itself.",
+      "Find out what each ticket asks for before starting it: read it in the user's tracker if you have access to it, otherwise ask. Suggest an order if one depends on another, and don't start the ones the user hasn't asked you to.",
+      `A ticket with no worktrees hasn't been started. To start it, pick a branch name that follows the repo's conventions and includes that ticket's ID, and for each repo it touches create a worktree with \`${addRepoCommand()}\`, filling in the repo's \`dir\` and that branch, each shell-quoted; use the same branch in every repo. Read the repos to explore, but edit only in the ticket's worktrees, never in the repos' own checkouts.`,
+      `Each time you create a worktree, then run \`open ${link('added', '&branch=<branch>&for=<ticket>')}\` with its branch and its ticket's ID, each URL-encoded, in place of <branch> and <ticket>, so it shows under that ticket in the user's Hangar.`,
+      "Commit a change only on the branch of the ticket it's for. If a ticket needs another's work that isn't merged yet, tell the user before you branch from it.",
+      `To show the user one ticket's changes, run \`open ${forTicket}\` with its ID URL-encoded in place of <ticket>; for the whole epic's, \`open ${link('diff')}\`. It opens the diff in their Hangar window.`,
+      promptFacts({ epic: { name: e?.name, ...(e?.title ? { title: e.title } : {}) }, root,
+        tickets: (e?.tickets || []).map((t) => ({ ticket: t, ...(e.done?.includes(t) ? { merged: true } : {}), worktrees: of(worktreesOf(t)) })),
+        ...(own.length ? { otherWorktrees: of(own) } : {}), repos }),
+    ].join('\n\n');
+  }
   const t = ticketByName(name);
   const lines = [];
   let facts;
@@ -1414,7 +1565,7 @@ function claude(name) {
   if (!term || stopped) {
     const root = cwdOf(name);
     term ??= vscode.window.createTerminal({ name: terminalName(name), cwd: root, env: { ...claudeEnv(), HANGAR_TICKET: name },
-      iconPath: new vscode.ThemeIcon(isChat(name) ? 'comment-discussion' : isReview(name) ? 'eye' : 'sparkle') });
+      iconPath: new vscode.ThemeIcon(isChat(name) ? 'comment-discussion' : isReview(name) ? 'eye' : isEpic(name) ? 'layers' : 'sparkle') });
     // Resume the ticket's last conversation, if Claude still has it (else start a fresh one). No
     // terminal means no Claude here (a closed window doesn't always report the session ending), so a
     // ticket or chat with a saved conversation resumes it
@@ -1712,6 +1863,11 @@ async function newTicket(el) {
   if (!input) return;
   const v = input.trim();
   const { name, branch } = parseTicketInput(v);
+  if (epicOf(name)) {
+    vscode.window.showInformationMessage(`${name} is in the epic ${epicOf(name).name}, so that's what opens. To give it a Claude of its own, take it out of the epic first.`);
+    await openTicket(name);
+    return;
+  }
   if (!ticketByName(name)) {
     fs.mkdirSync(DRAFTS_DIR, { recursive: true });
     writeJson(draftFile(name), { ticket: name, branch, root, at: Math.floor(Date.now() / 1000) });
@@ -1798,7 +1954,7 @@ function selectionTarget(doc) {
   } else return null;
   const inside = (dir) => dir && (file === dir || file.startsWith(dir.endsWith('/') ? dir : dir + '/'));
   const owner = [...worktrees.values()].filter((w) => inside(w.dir)).sort((a, b) => b.dir.length - a.dir.length)[0]?.ticket;
-  const name = owner || activeTicket;
+  const name = ownerOf(owner || activeTicket);
   if (!name || !threadOf(name)) return null;
   const cwd = cwdOf(name);
   return { name, rel: inside(cwd) ? path.relative(cwd, file) : file, ref };
@@ -2116,6 +2272,116 @@ async function removeReview(id) {
   await poll();
 }
 
+// Ticket IDs as typed, with spaces or commas between them. Each has to read back as itself: a branch
+// (abc-101-form) or a range (101-103) would be taken for another ticket.
+const parseTicketList = (v) => [...new Set(v.split(/[\s,;]+/).map((t) => t.replace(/^#/, '')).filter(Boolean)
+  .map((t) => (/^[A-Za-z]+-\d+$/.test(t) ? t.toUpperCase() : t)))];
+function checkTicketList(v, id, have = []) {
+  const list = parseTicketList(v);
+  if (!list.length) return 'At least one ticket ID, e.g. ABC-101';
+  for (const t of list) {
+    if (!/^[A-Za-z0-9][\w.-]*$/.test(t) || ticketOf(t) !== t) return `“${t}” isn't a ticket ID: write them one by one, like ABC-101 ABC-102`;
+    if (t === id) return `${t} is the epic itself: give the tickets in it`;
+    if (have.includes(t)) return `${t} is already in this epic`;
+    const e = epicOf(t);
+    if (e) return e.id === t ? `${t} is an epic of its own` : `${t} is already in the epic ${e.name}`;
+  }
+  return undefined;
+}
+const ticketListPrompt = (title, id, have) => vscode.window.showInputBox({
+  title, prompt: 'The IDs of its tickets, with spaces or commas between them.', placeHolder: 'ABC-101 ABC-102 ABC-103',
+  ignoreFocusOut: true, validateInput: (v) => checkTicketList(v, id, have),
+}).then((v) => v && parseTicketList(v));
+
+// What was typed for a new epic: its ID, its ID and a title, or just a name
+function parseEpicInput(input) {
+  const v = input.trim().replace(/\s+/g, ' ');
+  const m = v.match(/^#?([A-Za-z]+-\d+|\d+)(?:[\s:]+(.*))?$/);
+  if (m) return { id: m[1].toUpperCase(), name: m[1].toUpperCase(), title: m[2] || '' };
+  return { id: slug(v) || Date.now().toString(36), name: v, title: '' };
+}
+
+async function newEpic(el) {
+  const root = await pickProject(el, 'epic');
+  if (!root) return;
+  const input = await vscode.window.showInputBox({
+    title: `New epic in ${projectName(root)}: one Claude for several tickets`,
+    prompt: 'The epic or story’s ID, with a title if you like, or just a name.', placeHolder: 'ABC-100 Checkout redesign', ignoreFocusOut: true,
+    validateInput: (v) => {
+      if (!v.trim()) return 'An ID or a name';
+      const { id, name } = parseEpicInput(v);
+      if (epics[id]) return `There's already an epic ${epics[id].name}`;
+      const inside = epicOf(name);
+      return inside ? `${name} is a ticket in the epic ${inside.name}` : undefined;
+    },
+  });
+  if (!input?.trim()) return;
+  const e = parseEpicInput(input);
+  const list = await ticketListPrompt(`Tickets in ${e.name}: each gets its own branch and PR`, e.id);
+  if (!list) return;
+  fs.mkdirSync(EPICS_DIR, { recursive: true });
+  writeJson(epicFile(e.id), { ...e, root, tickets: list, at: Math.floor(Date.now() / 1000) });
+  readEpics();
+  await inPanel('hangar.panel', `Starting ${e.name}…`, async () => {
+    await poll();
+    await openTicket(`epic:${e.id}`);
+  });
+}
+
+// The epic's Claude was told its tickets when it started: a change since is typed into its prompt, for
+// you to send or delete
+async function offerToTell(name, message, text) {
+  if (!claudeTerminalFor(name)) return;
+  const pick = await vscode.window.showInformationMessage(`${message} Its Claude doesn't know yet.`, 'Write it in its prompt');
+  const term = pick && claudeTerminalFor(name);
+  if (!term) return;
+  term.sendText(`${text} `, false);
+  term.show(false);
+}
+
+async function addEpicTickets(name) {
+  const e = epics[epicId(name)];
+  if (!e) return;
+  const list = await ticketListPrompt(`Add tickets to ${e.name}`, e.id, e.tickets);
+  if (!list) return;
+  const wasHere = activeTicket && list.includes(activeTicket);
+  updateEpic(e.id, (now) => ({ tickets: [...new Set([...now.tickets, ...list])] }));
+  await poll();
+  if (wasHere) await openTicket(name);
+  offerToTell(name, `Added ${list.join(', ')} to ${e.name}.`, `This epic now also has ${list.join(', ')}.`);
+}
+
+async function removeEpicTicket({ name, epic }) {
+  const e = epics[epic];
+  if (!e) return;
+  const started = worktreesOf(name).length > 0 || !!drafts[name];
+  const ok = await vscode.window.showWarningMessage(`Take ${name} out of ${e.name}?`, { modal: true,
+    detail: started ? 'It goes to Tickets with its branches and worktrees as they are, and can have a Claude of its own there.' : 'It hasn’t been started, so it just leaves the list.' }, 'Take out');
+  if (ok !== 'Take out') return;
+  updateEpic(e.id, (now) => ({ tickets: now.tickets.filter((t) => t !== name), done: (now.done || []).filter((t) => t !== name) }));
+  await poll();
+  offerToTell(`epic:${e.id}`, `Took ${name} out of ${e.name}.`, `${name} is no longer part of this epic: leave it alone from now on.`);
+}
+
+// Removes the epic only: its tickets' worktrees and branches stay, as tickets of their own again
+async function removeEpic(id) {
+  const e = epics[id];
+  if (!e) return;
+  const name = `epic:${id}`;
+  const held = worktreesOf(name).length;
+  const ok = await vscode.window.showWarningMessage(`Remove the epic ${[e.name, e.title].filter(Boolean).join(' ')}?`, { modal: true,
+    detail: `Closes its Claude, whose conversation stays in Claude's history (claude --resume).${held ? ' Its worktrees and branches stay: their tickets go back under Tickets.' : ''}` }, 'Remove');
+  if (ok !== 'Remove') return;
+  claudeTerminalFor(name)?.dispose();
+  for (const f of [epicFile(id), path.join(AGENTS_DIR, `${name}.json`)]) try { fs.unlinkSync(f); } catch {}
+  delete agents[name];
+  readEpics();
+  // The scan drops the epic's claim on any worktrees of its own, and the window lets go of it (syncFolders)
+  await poll();
+  await poll();
+  tree.refresh();
+}
+
 const ticketPrompt = (title, value) => vscode.window.showInputBox({
   title,
   value,
@@ -2143,6 +2409,10 @@ async function promoteChat(id) {
   if (!input) return;
   const v = input.trim();
   const { name } = parseTicketInput(v);
+  if (epicOf(name)) {
+    vscode.window.showWarningMessage(`${name} is in the epic ${epicOf(name).name}, which has its own Claude. Take it out of the epic first, then turn the chat into ${name}.`);
+    return;
+  }
   // An existing ticket's Claude would be handed the chat's conversation: never while it's running
   // (its terminal is a Claude prompt, not a shell), and only on a yes if it has a conversation of its own
   if (ticketByName(name)) {
@@ -2313,10 +2583,12 @@ async function addRepo(name) {
     vscode.window.showErrorMessage(`${worktreeTool('add')} failed: ${String(err.stderr || err.message).trim().split('\n').pop()}`);
     return;
   }
+  // A branch that doesn't carry the ticket's ID is filed under it all the same
+  if (!t.draft && !t.worktrees.length) claimBranch(name, branch);
   await poll();
   await openTicket(name, { showClaude: false });
   const added = ticketByName(name)?.worktrees.find((w) => w.repo === repo);
-  if (added && claudeTerminalFor(name)) {
+  if (added && claudeTerminalFor(ownerOf(name))) {
     vscode.window.showInformationMessage(`Added ${repo} to ${name}. Claude doesn't know yet: tell it the worktree is ${added.dir}`);
   }
 }
@@ -2349,7 +2621,7 @@ async function handleRequests() {
 // reporting such a branch doesn't take it from that ticket. (A ticket's Claude does: it was told
 // the branch, and Move to ticket… always moves.)
 function ticketWorksOn(name, branch) {
-  if (!isChat(name)) return false;
+  if (!isChat(name) && !isEpic(name)) return false;
   const owner = draftFor(branch) || ticketOf(branch);
   if (!owner || owner === name || isChat(owner)) return false;
   return !!(drafts[owner] || agents[owner]) && !!ticketByName(owner);
@@ -2385,14 +2657,16 @@ async function handleRequestsOnce() {
       // it counts once git shows a worktree on it. Asked of git directly rather than through a scan,
       // which would first list the worktree as a ticket of its own.
       const made = !req.fromHook || await worktreeOnBranch(req.ticket, req.branch);
-      if (req.trusted && made && req.branch && checkBranch(req.branch) === undefined && !ticketWorksOn(req.ticket, req.branch)) claimBranch(req.ticket, req.branch);
+      // An epic's Claude works on several tickets: the branch is for one of them
+      const ticket = isEpic(req.ticket) ? epicTicketFor(req.ticket, req.branch || '', req.for) : req.ticket;
+      if (req.trusted && made && req.branch && checkBranch(req.branch) === undefined && !ticketWorksOn(ticket, req.branch)) claimBranch(ticket, req.branch);
       await poll();
-      if (req.ticket === activeTicket) await openTicket(req.ticket, { showClaude: false });
+      if (ownerOf(req.ticket) === activeTicket) await openTicket(req.ticket, { showClaude: false });
     }
     if (req.action === 'diff') {
       const t = threadOf(req.ticket);
       if (!t?.worktrees.length) continue;
-      if (t.name !== activeTicket) await openTicket(t.name, { showClaude: false });
+      if (ownerOf(t.name) !== activeTicket) await openTicket(t.name, { showClaude: false });
       await showDiff(t.worktrees.map((w) => w.id), displayName(t.name));
     }
   }
@@ -2418,7 +2692,7 @@ const hasLinkKey = (key) => typeof key === 'string' && /^[0-9a-f]{32}$/.test(key
 
 async function confirmLink(req) {
   const what = isChat(req.ticket) ? `the chat "${displayName(req.ticket)}"`
-    : isReview(req.ticket) ? `the review of ${displayName(req.ticket).replace(/^Review of /, '')}` : `the ticket ${req.ticket}`;
+    : isReview(req.ticket) ? `the review of ${displayName(req.ticket).replace(/^Review of /, '')}` : isEpic(req.ticket) ? `the epic ${displayName(req.ticket)}` : `the ticket ${req.ticket}`;
   const ok = await vscode.window.showWarningMessage(
     req.action === 'diff' ? `A link wants to show the changes of ${what}. Show them?` : `A link wants to open ${what} in Hangar. Open it?`,
     { modal: true, detail: `It came from outside Hangar: a web page, another app or the terminal.${req.action === 'open' ? ' Opening it starts or resumes its Claude.' : ''}` },
@@ -2427,7 +2701,8 @@ async function confirmLink(req) {
 }
 
 // <scheme>://<publisher>.hangar/{open,diff}?ticket=…[&key=…]: how Claude shows you the diff and the
-// menu bar opens a chat or ticket. …/added?ticket=…&branch=…&key=…: a ticket's Claude made a worktree. A link that lands in another editor window is passed on to the
+// menu bar opens a chat or ticket. …/added?ticket=…&branch=…[&for=…]&key=…: a ticket's Claude made a worktree
+// (`for`: which of its tickets, when it's an epic's). A link that lands in another editor window is passed on to the
 // Hangar window through the requests folder.
 const linkHandler = {
   handleUri(uri) {
@@ -2439,7 +2714,7 @@ const linkHandler = {
     // Only a ticket's own Claude says which branch is the ticket's: never a link from outside
     if (action === 'added' && !trusted) return;
     fs.mkdirSync(REQUESTS_DIR, { recursive: true });
-    writeJson(path.join(REQUESTS_DIR, `${Date.now()}-${process.pid}.json`), { action, ticket, branch: query.get('branch') || undefined, trusted });
+    writeJson(path.join(REQUESTS_DIR, `${Date.now()}-${process.pid}.json`), { action, ticket, branch: query.get('branch') || undefined, for: query.get('for') || undefined, trusted });
     handleRequests();
   },
 };
@@ -2464,7 +2739,7 @@ const threadStatus = (wts) => ({
 });
 function writeStatus() {
   if (!isHangarWindow() || !menuBarOn()) return;
-  const names = [...Object.values(chats).map((c) => `chat:${c.id}`), ...tickets().map((t) => t.name), ...Object.keys(reviews).map((id) => `review:${id}`)];
+  const names = [...Object.values(chats).map((c) => `chat:${c.id}`), ...looseTickets().map((t) => t.name), ...Object.keys(epics).map((id) => `epic:${id}`), ...Object.keys(reviews).map((id) => `review:${id}`)];
   try {
     writeJson(STATUS_FILE, {
       at: Math.floor(Date.now() / 1000),
@@ -2477,7 +2752,9 @@ function writeStatus() {
       running: names.filter((n) => claudeTerminalFor(n)),
       chats: Object.values(chats).map((c) => ({ name: `chat:${c.id}`, title: c.title || 'New chat', folder: projectName(chatCwd(c)), at: c.at || 0,
         color: PALETTE_HEX[colorOf[`chat:${c.id}`] ?? 0], ...threadStatus(worktreesOf(`chat:${c.id}`)) })),
-      tickets: tickets().map((t) => ({
+      epics: Object.values(epics).map((e) => ({ name: `epic:${e.id}`, label: e.name, title: e.title || '', done: e.done?.length || 0, total: e.tickets.length,
+        color: PALETTE_HEX[colorOf[`epic:${e.id}`] ?? 0], ...threadStatus(epicWorktrees(e)) })),
+      tickets: looseTickets().map((t) => ({
         name: t.name, color: PALETTE_HEX[colorOf[t.name] ?? 0], draft: !!t.draft, folder: projectName(t.root), ...threadStatus(t.worktrees),
       })),
       reviews: Object.values(reviews).map((r) => {
@@ -2621,10 +2898,12 @@ async function ensureHooks(ctx, hookPath) {
 // Diff of everything selected in the list (⌘-click several tickets or branches), or just `el`
 async function diffSelection(el, selection) {
   const items = selection?.length ? selection : [el];
-  const ids = [...new Set(items.flatMap((it) => ['ticket', 'agent', 'review'].includes(it.kind) ? worktreesOf(it.name).map((w) => w.id)
+  const ids = [...new Set(items.flatMap((it) => ['ticket', 'agent', 'review', 'epic', 'epicTicket'].includes(it.kind) ? worktreesOf(it.name).map((w) => w.id)
     : it.kind === 'repo' ? it.ids : [it.id]))];
   const names = [...new Set(ids.map((id) => worktrees.get(id)?.ticket).filter(Boolean))].map(displayName);
   if (!ids.length) return;
+  // An epic by itself goes by its own name, not its tickets'
+  if (items.length === 1 && items[0].kind === 'epic') return showDiff(ids, displayName(items[0].name));
   await showDiff(ids, names.length > 2 ? `${names.length} tickets` : names.join(' + '));
 }
 
@@ -2750,7 +3029,10 @@ function activate(ctx) {
         const chatItems = Object.values(chats).sort((a, b) => (b.at || 0) - (a.at || 0)).map((c) => ({
           label: `$(comment-discussion) ${c.title || 'New chat'}`, description: projectName(chatCwd(c)), name: `chat:${c.id}`,
         }));
-        const ticketItems = tickets().map((t) => ({
+        const epicItems = Object.values(epics).map((e) => ({
+          label: `$(layers) ${e.name}`, description: [e.title, e.tickets.join(', ')].filter(Boolean).join(' · '), name: `epic:${e.id}`,
+        }));
+        const ticketItems = looseTickets().map((t) => ({
           label: `$(tag) ${t.name}`, description: t.worktrees.map((w) => `${w.repo} ${w.branch}`).join(', '), name: t.name,
         }));
         const reviewItems = Object.values(reviews).sort((a, b) => (b.at || 0) - (a.at || 0)).map((r) => ({
@@ -2759,8 +3041,9 @@ function activate(ctx) {
         const pick = await vscode.window.showQuickPick([
           ...(chatItems.length ? [{ label: 'Chats', kind: vscode.QuickPickItemKind.Separator }, ...chatItems] : []),
           ...(ticketItems.length ? [{ label: 'Tickets', kind: vscode.QuickPickItemKind.Separator }, ...ticketItems] : []),
+          ...(epicItems.length ? [{ label: 'Epics', kind: vscode.QuickPickItemKind.Separator }, ...epicItems] : []),
           ...(reviewItems.length ? [{ label: 'Reviews', kind: vscode.QuickPickItemKind.Separator }, ...reviewItems] : []),
-        ], { placeHolder: 'Open a ticket, chat or review in this window', matchOnDescription: true });
+        ], { placeHolder: 'Open a ticket, epic, chat or review in this window', matchOnDescription: true });
         name = pick?.name;
       }
       if (name) await openTicket(name);
@@ -2779,7 +3062,7 @@ function activate(ctx) {
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
       if (!isHangarWindow()) return;
       const dir = vscode.workspace.workspaceFolders?.[1]?.uri.fsPath;
-      const ticket = [...worktrees.values()].find((w) => w.dir === dir)?.ticket;
+      const ticket = ownerOf([...worktrees.values()].find((w) => w.dir === dir)?.ticket);
       if (ticket && ticket !== activeTicket) {
         activeTicket = ticket;
         context.workspaceState.update('hangar.activeTicket', ticket);
@@ -2796,6 +3079,12 @@ function activate(ctx) {
     vscode.commands.registerCommand('hangar.forgetDraft', (el) => forgetDraft(el.name)),
     vscode.commands.registerCommand('hangar.newChat', (el) => newChat(el)),
     vscode.commands.registerCommand('hangar.newReview', (el) => newReview(el)),
+    vscode.commands.registerCommand('hangar.newEpic', (el) => newEpic(el)),
+    vscode.commands.registerCommand('hangar.openThisEpic', (el) => openTicket(el.name)),
+    vscode.commands.registerCommand('hangar.diffEpic', (el, selection) => diffSelection(el, selection)),
+    vscode.commands.registerCommand('hangar.addEpicTickets', (el) => addEpicTickets(el.name)),
+    vscode.commands.registerCommand('hangar.removeEpicTicket', (el) => removeEpicTicket(el)),
+    vscode.commands.registerCommand('hangar.removeEpic', (el) => removeEpic(epicId(el.name))),
     vscode.commands.registerCommand('hangar.sendSelection', (uri, range) => sendSelection(uri instanceof vscode.Uri ? uri : undefined, range)),
     vscode.languages.registerCodeActionsProvider([{ scheme: 'file' }, { scheme: 'hangar-base' }], new SelectionActions()),
     // ⌘L adds a selection only in a file that has a Claude to add it to; elsewhere it stays the editor's
@@ -2840,6 +3129,7 @@ function activate(ctx) {
   fs.mkdirSync(DRAFTS_DIR, { recursive: true });
   fs.mkdirSync(CHATS_DIR, { recursive: true });
   fs.mkdirSync(REVIEWS_DIR, { recursive: true });
+  fs.mkdirSync(EPICS_DIR, { recursive: true });
   // A Claude going idle may have left a check running: looked up then, not on every hook report
   const idleOnes = () => Object.keys(agents).filter((n) => agents[n].state === 'idle').sort().join('\n');
   const agentWatch = fs.watch(AGENTS_DIR, () => {
@@ -2855,7 +3145,8 @@ function activate(ctx) {
   const chatWatch = fs.watch(CHATS_DIR, () => { readChats(); tree.refresh(); });
   // A review added or removed in another window: its worktree is filed under it on the next scan
   const reviewWatch = fs.watch(REVIEWS_DIR, () => { readReviews(); tree.refresh(); });
-  ctx.subscriptions.push({ dispose: () => { agentWatch.close(); requestWatch.close(); draftWatch.close(); chatWatch.close(); reviewWatch.close(); } });
+  const epicWatch = fs.watch(EPICS_DIR, () => { readEpics(); tree.refresh(); });
+  ctx.subscriptions.push({ dispose: () => { epicWatch.close(); agentWatch.close(); requestWatch.close(); draftWatch.close(); chatWatch.close(); reviewWatch.close(); } });
   hasGtr();
   const hookPath = installHook();
   syncMenuBar().catch(() => {});
@@ -2903,7 +3194,7 @@ function activate(ctx) {
     // A Hangar window opened from outside (a link, Recent) knows its ticket from its folders
     if (isHangarWindow() && !activeTicket) {
       const dir = vscode.workspace.workspaceFolders?.[1]?.uri.fsPath;
-      activeTicket = [...worktrees.values()].find((w) => w.dir === dir)?.ticket || null;
+      activeTicket = ownerOf([...worktrees.values()].find((w) => w.dir === dir)?.ticket) || null;
       tree.refresh();
       updateStatusBar();
     }

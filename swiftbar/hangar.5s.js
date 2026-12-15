@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // <xbar.title>Hangar</xbar.title>
-// <xbar.desc>What each Hangar chat's, ticket's and review's Claude is doing, and failing CI.</xbar.desc>
+// <xbar.desc>What each Hangar chat's, ticket's, epic's and review's Claude is doing, and failing CI.</xbar.desc>
 // <swiftbar.hideAbout>true</swiftbar.hideAbout>
 // <swiftbar.hideRunInTerminal>true</swiftbar.hideRunInTerminal>
 // <swiftbar.hideLastUpdated>true</swiftbar.hideLastUpdated>
@@ -9,9 +9,10 @@
 //
 // Hangar in the Mac menu bar (SwiftBar runs this every 5 seconds). The Hangar extension installs
 // it, with the Node it runs on, when its hangar.menuBar setting is on, and keeps it up to date. It reads:
-//   ~/.cache/hangar/status.json   the Hangar window's chats, tickets, reviews, PRs and CI, and which Claudes run
+//   ~/.cache/hangar/status.json   the Hangar window's chats, tickets, epics, reviews, PRs and CI, and which Claudes run
 //   ~/.cache/hangar/agents/       what each Claude is doing, from its hooks (fresher than the above)
 //   ~/.cache/hangar/chats/        the chats, for when the Hangar window isn't open
+//   ~/.cache/hangar/epics/        the epics, likewise
 //   ~/.cache/hangar/reviews/      the reviews, likewise
 const fs = require('fs');
 const os = require('os');
@@ -88,6 +89,8 @@ const workspace = status?.workspace || path.join(HOME, '.local/share/hangar/Hang
 const chats = open ? status.chats
   : jsonIn(path.join(CACHE, 'chats')).filter((c) => c.id).map((c) => ({ name: `chat:${c.id}`, title: c.title || 'New chat', folder: path.basename(c.cwd || c.root || ''), at: c.at || 0 }));
 const tickets = status?.tickets || [];
+const epics = open ? status.epics || []
+  : jsonIn(path.join(CACHE, 'epics')).filter((e) => e.id && Array.isArray(e.tickets)).map((e) => ({ name: `epic:${e.id}`, label: e.name, title: e.title || '', done: e.done?.length || 0, total: e.tickets.length }));
 const reviews = open ? status.reviews || []
   : jsonIn(path.join(CACHE, 'reviews')).filter((r) => r.id).map((r) => ({ name: `review:${r.id}`, title: `#${r.number} ${r.title || ''}`.trim(), folder: r.repo }));
 
@@ -121,8 +124,10 @@ const items = [
   // A chat's worktrees (its Claude made some) show like a ticket's: their CI and PRs
   ...chats.map((c) => ({ name: c.name, label: clean(c.title), note: c.folder, chat: true, thread: c, color: c.color })),
   ...tickets.map((t) => ({ name: t.name, label: clean(t.name), note: t.draft ? 'no repos yet' : [...new Set(t.repos)].join(', '), thread: t, color: t.color })),
+  // An epic is one row: its Claude, how many of its tickets are merged, and all their PRs under it
+  ...epics.map((e) => ({ name: e.name, label: clean(e.label), note: [e.title, e.done ? `${e.done}/${e.total} merged` : `${e.total} ticket${e.total === 1 ? '' : 's'}`].filter(Boolean).join(' · '), sf: 'square.stack.3d.up', thread: e, color: e.color })),
   // A review leads with its repo and number, like its row in the panel
-  ...reviews.map((r) => ({ name: r.name, label: clean(`${r.folder} ${String(r.title).replace(/^(#\d+).*/, '$1')}`), note: String(r.title).replace(/^#\d+\s*/, ''), review: true, thread: r, color: r.color })),
+  ...reviews.map((r) => ({ name: r.name, label: clean(`${r.folder} ${String(r.title).replace(/^(#\d+).*/, '$1')}`), note: String(r.title).replace(/^#\d+\s*/, ''), review: true, sf: 'eye', thread: r, color: r.color })),
 ].map((it) => ({ ...it, state: stateOf(it.name), at: agents[it.name]?.at || 0 }));
 items.sort((a, b) => b.at - a.at);
 
@@ -144,10 +149,10 @@ const row = (it) => {
   const failed = it.thread?.ci === 'fail';
   const ci = failed ? ' ✗ CI failed' : it.thread?.ci === 'pending' ? ' ◌ CI running' : '';
   const when = it.state === 'needs-input' || it.state === 'working' ? ` · ${since(it.at)}` : '';
-  // Its icon in the chat's or ticket's own color, the one it has in the Hangar panel (a review's is
-  // the system's eye, tinted)
+  // Its icon in the chat's or ticket's own color, the one it has in the Hangar panel (an epic's
+  // and a review's are the system's, tinted)
   const colored = /^#[0-9a-f]{6},#[0-9a-f]{6}$/i.test(it.color || '');
-  const icon = it.review ? `sfimage=eye${colored ? ` sfcolor=${pick(it.color)}` : ''}`
+  const icon = it.sf ? `sfimage=${it.sf}${colored ? ` sfcolor=${pick(it.color)}` : ''}`
     : colored ? `image=${mark(pick(it.color), it.chat ? 'chat' : 'tag')}`
     : `sfimage=${it.chat ? 'bubble.left' : 'tag'}`;
   out.push(`${it.label}${it.note ? `${DIM}  ${clean(it.note)}${RESET}` : ''}${ci}${when} | href=${link(it.name)} ${icon} ansi=true${failed ? ` color=${pick('#cf222e,#ff7b72')}` : ''}`);
@@ -183,7 +188,7 @@ if (stopped.length) {
   const at = out.findIndex((l) => l.startsWith(`Not running (${stopped.length})`));
   out[at] = `Not running (${stopped.length}) | color=gray`;
 }
-if (!items.length) out.push('No chats, tickets or reviews yet | color=gray');
+if (!items.length) out.push('No chats, tickets, epics or reviews yet | color=gray');
 out.push('---');
 out.push(`Open Hangar | bash=/usr/bin/open param1=-a param2="${app}" param3="${workspace}" terminal=false`);
 out.push('Refresh | refresh=true');
